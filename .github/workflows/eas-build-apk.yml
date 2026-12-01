@@ -1,6 +1,11 @@
 name: Build Android APK
 
 on:
+  # Build automatically when the Android build pipeline itself changes on main.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/eas-build-apk.yml'
   workflow_dispatch:
     inputs:
       profile:
@@ -25,7 +30,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22'
           cache: npm
 
       - name: Install dependencies
@@ -40,8 +45,10 @@ jobs:
       - name: Setup Expo and EAS
         uses: expo/expo-github-action@v8
         with:
-          eas-version: latest
+          eas-version: '27.11.0'
           token: ${{ secrets.EXPO_TOKEN }}
 
       - name: Build Android APK
-        run: eas build --platform android --profile ${{ inputs.profile }} --non-interactive
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'preview' }}
+        run: eas build --platform android --profile "$BUILD_PROFILE" --non-interactive
