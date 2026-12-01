@@ -34,6 +34,9 @@ jobs:
       - name: Apply pre-build i18n patches
         run: node scripts/patch-activity-editor-i18n.js
 
+      - name: Verify Gemini setup regression tests
+        run: node scripts/test-gemini-setup.cjs
+
       - name: Setup Expo and EAS
         uses: expo/expo-github-action@v8
         with:

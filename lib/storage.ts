@@ -25,7 +25,7 @@ export const getSettings = async () => {
   // [修改] 移除 FatSecret 欄位
   return data ? JSON.parse(data) : { 
     apiKey: "", 
-    model: "gemini-flash-latest", 
+    model: "", 
     language: "zh-TW"
   };
 };

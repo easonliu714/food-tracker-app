@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { getSettings } from "./storage";
+import { createGeminiSetupClient } from "./gemini-setup";
 import { differenceInDays, subDays, format } from "date-fns";
 import * as FileSystem from 'expo-file-system';
 import { db } from "./db";
@@ -10,19 +11,29 @@ async function getModel() {
   const { apiKey, model } = await getSettings();
   if (!apiKey) throw new Error("API Key not found");
   const genAI = new GoogleGenerativeAI(apiKey);
-  return genAI.getGenerativeModel({ model: model || "gemini-flash-latest" });
+  if (!model) throw new Error("Gemini model not configured");
+  return genAI.getGenerativeModel({ model });
 }
 
-export async function validateApiKey(apiKey: string) {
+// Verify via models.list, not generateContent. Abort bounded network requests.
+async function withSetupDeadline<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const genAI = new GoogleGenerativeAI(apiKey);
-    const testModel = genAI.getGenerativeModel({ model: "gemini-flash-latest" });
-    await testModel.generateContent("Hi");
-    return { valid: true, models: ["gemini-flash-latest", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-1.0-pro"] };
-  } catch (error: any) {
-    return { valid: false, error: error.message || "Invalid Key" };
+    return await Promise.race([work(controller.signal), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { controller.abort(); reject(new Error("Gemini request timeout")); }, 15000);
+    })]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
+const setupClient = createGeminiSetupClient(
+  (url, options) => fetch(url, options),
+  ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
+  Math.random, withSetupDeadline,
+);
+export const validateApiKey = setupClient.validateApiKey;
+export const testGeminiModel = setupClient.testGeminiModel;
 
 const getProfileContext = (profile: any) => {
     if (!profile) return "";

@@ -22,7 +22,7 @@ import { ThemedText } from "@/components/themed-text";
 import { useAuth } from "@/hooks/use-auth";
 import { useThemeColor } from "@/hooks/use-theme-color";
 import { saveSettings, getSettings, getAnalysisGrid, saveAnalysisGrid } from "@/lib/storage";
-import { validateApiKey } from "@/lib/gemini";
+import { validateApiKey, testGeminiModel } from "@/lib/gemini";
 import { db } from "@/lib/db";
 import { userProfiles, foodLogs, dailyMetrics, foodItems, activityLogs, reminderSettings } from "@/drizzle/schema"; 
 import { eq, isNotNull } from "drizzle-orm"; 
@@ -131,7 +131,10 @@ export default function ProfileScreen() {
   );
   
   const [apiKey, setApiKey] = useState("");
-  const [selectedModel, setSelectedModel] = useState("gemini-flash-latest");
+  const [selectedModel, setSelectedModel] = useState("");
+  const [verifiedKey, setVerifiedKey] = useState<string | null>(null);
+  const [testingModel, setTestingModel] = useState<string | null>(null);
+  const aiOperation = useRef(false);
   const [modelList, setModelList] = useState<string[]>([]);
   
   const [profileId, setProfileId] = useState<number | null>(null);
@@ -460,8 +463,10 @@ export default function ProfileScreen() {
     async function load() {
       try {
         const s = await getSettings();
-        if(s.apiKey) setApiKey(s.apiKey);
-        if(s.model) setSelectedModel(s.model);
+        setApiKey(s.apiKey || "");
+        setSelectedModel(s.model || "");
+        setVerifiedKey(null);
+        setModelList([]);
         const result = await db.select().from(userProfiles).limit(1);
         if(result.length > 0) {
           const p = result[0];
@@ -498,17 +503,60 @@ export default function ProfileScreen() {
     load();
   }, [isAuthenticated]);
 
+  // Draft credentials never replace the saved pair until the selected model passes.
+  const handleApiKeyChange = (value: string) => {
+    if (aiOperation.current) return;
+    setApiKey(value);
+    setVerifiedKey(null);
+    setModelList([]);
+    setShowModelPicker(false);
+  };
   const handleTestKey = async () => {
-    if (!apiKey) return Alert.alert(t('error', lang), t('api_key_placeholder', lang));
+    const key = apiKey.trim();
+    if (aiOperation.current || !key) return;
+    aiOperation.current = true;
     setTestingKey(true);
-    const res = await validateApiKey(apiKey);
-    setTestingKey(false);
-    if (res.valid && res.models) {
+    setVerifiedKey(null);
+    setModelList([]);
+    try {
+      const res = await validateApiKey(key);
+      if (!res.valid) { Alert.alert(t('error', lang), t(res.errorKey, lang)); return; }
+      setVerifiedKey(key);
       setModelList(res.models);
-      const bestMatch = res.models.find(m => m.includes('flash')) || res.models[0];
-      if (bestMatch) setSelectedModel(bestMatch);
-      Alert.alert(t('success', lang), "API Key OK");
-    } else { Alert.alert(t('error', lang), res.error || "Invalid Key"); }
+      if (!res.models.length) { Alert.alert(t('tip', lang), t('gemini_no_models', lang)); return; }
+      setShowModelPicker(true);
+    } catch {
+      Alert.alert(t('error', lang), t('gemini_network', lang));
+    } finally {
+      aiOperation.current = false;
+      setTestingKey(false);
+    }
+  };
+  const handleTestModel = async (model: string) => {
+    const key = apiKey.trim();
+    if (aiOperation.current || verifiedKey !== key || !modelList.includes(model)) return;
+    aiOperation.current = true;
+    setShowModelPicker(false);
+    setTestingModel(model);
+    try {
+      const res = await testGeminiModel(key, model);
+      if (!res.ok) {
+        if (res.errorKey === 'gemini_key_invalid' || res.errorKey === 'gemini_permission') {
+          setVerifiedKey(null); setModelList([]);
+        }
+        Alert.alert(t('error', lang), t(res.errorKey, lang));
+        return;
+      }
+      try { await saveSettings({ apiKey: key, model }); }
+      catch { Alert.alert(t('error', lang), t('gemini_save_failed', lang)); return; }
+      setSelectedModel(model);
+      Alert.alert(t('success', lang), t('gemini_model_saved', lang, { model }));
+    } catch {
+      Alert.alert(t('error', lang), t('gemini_network', lang));
+    } finally {
+      aiOperation.current = false;
+      setTestingModel(null);
+    }
   };
 
   const scheduleLocalNotifications = async () => {
@@ -568,9 +616,10 @@ export default function ProfileScreen() {
   };
 
   const handleSave = async () => {
+    if (aiOperation.current) return;
     setLoading(true);
     try {
-        await saveSettings({ apiKey, model: selectedModel, language: lang });
+        await saveSettings({ language: lang }); // AI settings only after successful model test.
         const w = parseFloat(currentWeight) || 60;
         const h = parseInt(heightCm) || 170;
         const safeBirth = isValid(birthDate) ? birthDate : new Date(1990, 0, 1);
@@ -668,18 +717,24 @@ export default function ProfileScreen() {
                 <ThemedText type="subtitle">{t('ai_settings', lang)}</ThemedText>
                 <View style={{marginTop:12}}>
                   <ThemedText style={{fontSize:12, color:textSecondary, marginBottom: 4}}>{t('api_key_placeholder', lang)}</ThemedText>
-                  <TextInput style={[styles.input, {color: textColor, borderColor, backgroundColor: inputBackground, borderWidth: 0}]} value={apiKey} onChangeText={setApiKey} secureTextEntry placeholder="AI Studio Key..." placeholderTextColor="#999" />
+                  <TextInput style={[styles.input, {color: textColor, borderColor, backgroundColor: inputBackground, borderWidth: 0}]} value={apiKey} onChangeText={handleApiKeyChange} editable={!testingKey && !testingModel} autoCapitalize="none" autoCorrect={false} secureTextEntry placeholder={t("api_key_placeholder", lang)} placeholderTextColor="#999" />
                   <Pressable onPress={() => setShowApiHelpModal(true)} style={{alignSelf: 'flex-end', marginTop: 8}}><ThemedText style={{fontSize:12, color: tintColor, textDecorationLine:'underline'}}>{t('how_to_get_key', lang)}</ThemedText></Pressable>
                 </View>
-                <Pressable onPress={handleTestKey} disabled={testingKey || !apiKey} style={[styles.btn, {marginTop:12, padding:10, backgroundColor: (!apiKey || testingKey) ? '#ccc' : tintColor}]}>{testingKey ? <ActivityIndicator color="white"/> : <ThemedText style={{color:'white', fontWeight:'600'}}>{t('test_key', lang)}</ThemedText>}</Pressable>
-                <View style={{marginTop:12}}>
-                    <ThemedText style={{fontSize:12, color:textSecondary, marginBottom:4}}>{t('current_model', lang)}</ThemedText>
-                    <Pressable style={[styles.input, {justifyContent:'center', borderColor, backgroundColor: inputBackground, borderWidth: 0}]} onPress={() => modelList.length > 0 ? setShowModelPicker(true) : Alert.alert(t('tip', lang), t('test_key_first', lang) || "Test Key First")}>
-                        <ThemedText style={{color:textColor}}>{selectedModel}</ThemedText>
-                        <Ionicons name="chevron-down" size={16} color={textColor} style={{position:'absolute', right:12}}/>
-                    </Pressable>
-                </View>
-             </View>
+                <Pressable onPress={handleTestKey} disabled={testingKey || !!testingModel || !apiKey.trim()} style={[styles.btn, {marginTop:12, padding:10, backgroundColor: (!apiKey.trim() || testingKey || testingModel) ? '#ccc' : tintColor}]}>
+                   {testingKey ? <ActivityIndicator color="white"/> : <ThemedText style={{color:'white', fontWeight:'600'}}>{t('gemini_verify_key', lang)}</ThemedText>}
+                 </Pressable>
+                 {verifiedKey === apiKey.trim() && <ThemedText style={{color:tintColor, marginTop:8}}>{t('gemini_key_verified', lang)}</ThemedText>}
+                 <View style={{marginTop:12}}>
+                     <ThemedText style={{fontSize:12, color:textSecondary, marginBottom:4}}>{t('gemini_saved_model', lang)}</ThemedText>
+                     <ThemedText style={{color:textColor}}>{selectedModel || t('gemini_not_configured', lang)}</ThemedText>
+                     <Pressable disabled={testingKey || !!testingModel || verifiedKey !== apiKey.trim() || modelList.length === 0} style={[styles.input, {marginTop:8, justifyContent:'center', borderColor, backgroundColor: inputBackground, borderWidth: 0, opacity: verifiedKey === apiKey.trim() && modelList.length > 0 && !testingKey && !testingModel ? 1 : 0.5}]} onPress={() => setShowModelPicker(true)}>
+                         <ThemedText style={{color:textColor}}>{t('gemini_select_model', lang)}</ThemedText>
+                         <Ionicons name="chevron-down" size={16} color={textColor} style={{position:'absolute', right:12}}/>
+                     </Pressable>
+                     {testingModel && <View style={{flexDirection:'row', alignItems:'center', marginTop:10}}><ActivityIndicator color={tintColor}/><ThemedText style={{marginLeft:8, flex:1}}>{t('gemini_testing_model', lang, {model:testingModel})}</ThemedText></View>}
+                     <ThemedText style={{fontSize:12, color:textSecondary, marginTop:8}}>{t('gemini_setup_hint', lang)}</ThemedText>
+                 </View>
+              </View>
          </TutorialTarget>
 
          {/* 2. Notification */}
@@ -912,7 +967,7 @@ export default function ProfileScreen() {
 
          {/* 6. Save Button */}
          <TutorialTarget targetKey="profile_save" style={{ padding: 10 }} onMeasure={(y) => targetPositions.current['profile_save'] = y} adjustment={{ offsetY: -650, heightAdd: 100 }}>
-             <Pressable onPress={handleSave} style={[styles.btn, {backgroundColor: tintColor, marginTop: 20}]}>
+             <Pressable onPress={handleSave} disabled={testingKey || !!testingModel} style={[styles.btn, {backgroundColor: tintColor, marginTop: 20, opacity: testingKey || testingModel ? 0.5 : 1}]}>
                 <ThemedText style={{color:'white', fontWeight:'bold', fontSize:16}}>{t('save_settings', lang)}</ThemedText>
              </Pressable>
          </TutorialTarget>
@@ -1003,13 +1058,13 @@ export default function ProfileScreen() {
       </Modal>
 
       {/* Model Modal */}
-      <Modal visible={showModelPicker} transparent animationType="fade">
+      <Modal visible={showModelPicker} transparent animationType="fade" onRequestClose={() => setShowModelPicker(false)}>
         <View style={styles.modalOverlay}>
           <View style={[styles.modalContent, {backgroundColor: cardBackground}]}>
-            <ThemedText type="subtitle" style={{marginBottom:10}}>Model</ThemedText>
+            <ThemedText type="subtitle" style={{marginBottom:10}}>{t('gemini_select_model', lang)}</ThemedText>
             <ScrollView style={{maxHeight: 300}}>
               {modelList.map(m => (
-                <Pressable key={m} onPress={() => {setSelectedModel(m); setShowModelPicker(false);}} style={{padding: 15, borderBottomWidth:1, borderColor:'#eee'}}>
+                <Pressable key={m} onPress={() => void handleTestModel(m)} style={{padding: 15, borderBottomWidth:1, borderColor:'#eee'}}>
                   <ThemedText style={{color: selectedModel===m?tintColor:textColor, fontWeight: selectedModel===m?'bold':'normal'}}>{m}</ThemedText>
                 </Pressable>
               ))}
